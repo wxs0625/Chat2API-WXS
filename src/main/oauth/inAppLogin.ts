@@ -113,12 +113,18 @@ export class InAppLoginManager extends EventEmitter {
 
       this.emit('status', { status: 'starting', message: 'Opening login window...' })
 
-      this.createLoginWindow()
-      this.setupTokenInterception()
+      void this.createLoginWindow().catch((error) => {
+        if (this.isCompleted) return
+        console.error('[InAppLogin] Failed to create login window:', error)
+        this.complete({
+          success: false,
+          error: `Failed to open login window: ${error instanceof Error ? error.message : String(error)}`,
+        })
+      })
     })
   }
 
-  private createLoginWindow(): void {
+  private async createLoginWindow(): Promise<void> {
     if (!this.config) return
 
     const partition = `persist:oauth-${Date.now()}`
@@ -128,22 +134,22 @@ export class InAppLoginManager extends EventEmitter {
     // blocked by provider websites that reject Electron's default UA.
     this.loginSession.setUserAgent(IN_APP_LOGIN_UA)
 
-    // Apply the configured upstream proxy (manual URL or local Clash client)
-    // to the login session so registration/login egresses through it. When
-    // upstream proxy is disabled keep the legacy behavior: 'none' forces a
-    // direct connection, otherwise the system proxy is used.
-    applySessionProxy(this.loginSession)
-      .then((info) => {
-        if (!info.active && this.options?.proxyMode === 'none') {
-          return this.loginSession?.setProxy({ mode: 'direct' })
-        }
-        if (info.active) {
-          console.log(`[InAppLogin] Upstream proxy applied: ${info.url} (${info.source})`)
-        }
-      })
-      .catch((error) => {
-        console.error('[InAppLogin] Failed to set proxy:', error)
-      })
+    // Apply the upstream proxy before the first navigation. Loading immediately
+    // while setProxy() is still in flight can race the session configuration
+    // and surface ERR_CONNECTION_CLOSED / ERR_TUNNEL_CONNECTION_FAILED.
+    try {
+      const info = await applySessionProxy(this.loginSession)
+      if (!info.active && this.options?.proxyMode === 'none') {
+        await this.loginSession.setProxy({ mode: 'direct' })
+      } else if (!info.active) {
+        await this.loginSession.setProxy({ mode: 'system' })
+      }
+      if (info.active) {
+        console.log(`[InAppLogin] Upstream proxy applied: ${info.url} (${info.source})`)
+      }
+    } catch (error) {
+      console.error('[InAppLogin] Failed to set proxy:', error)
+    }
 
     this.loginWindow = new BrowserWindow({
       width: 500,
@@ -202,11 +208,15 @@ export class InAppLoginManager extends EventEmitter {
     })
 
     // Handle page load failures (e.g. ERR_CONNECTION_CLOSED)
-    this.loginWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
-      // Ignore sub-frame errors and non-primary frame errors
+    this.loginWindow.webContents.on(
+      'did-fail-load',
+      (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      // Sub-frame failures (ads, trackers, embedded widgets) must not fail or
+      // restart the provider login page. Only a primary-frame load can retry.
       if (this.isCompleted) return
+      if (isMainFrame === false) return
 
-      console.error('[InAppLogin] did-fail-load:', { errorCode, errorDescription, validatedURL })
+      console.error('[InAppLogin] did-fail-load:', { errorCode, errorDescription, validatedURL, isMainFrame })
 
       // Ignore errors for sub-frames (isMainFrame would be checked via event)
       // ERR_ABORTED (-3) is usually triggered by navigation during page load
@@ -243,8 +253,10 @@ export class InAppLoginManager extends EventEmitter {
           error: `Failed to load login page after ${MAX_LOAD_RETRIES} retries: ${errorDescription} (${errorCode})`,
         })
       }
-    })
+      },
+    )
 
+    this.setupTokenInterception()
     this.loadUrlWithRetry()
   }
 
@@ -533,6 +545,7 @@ export class InAppLoginManager extends EventEmitter {
     })
 
     this.loginWindow?.webContents.on('did-finish-load', () => {
+      this.loadRetryCount = 0
       console.log('[InAppLogin] Page finished loading, starting token checks')
       this.delayedTokenCheck()
     })
