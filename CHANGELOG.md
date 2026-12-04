@@ -2,6 +2,12 @@
 
 本项目的所有重要变更都会记录在此文件中。
 
+## [1.7.17] - 2026-12-04
+
+### 🐛 修复 (Bug Fixes)
+
+- stabilize Qwen OAuth login page loading (`de92fcc`)
+
 ## [1.7.16] - 2026-10-16
 
 ### 🐛 修复 (Bug Fixes)
